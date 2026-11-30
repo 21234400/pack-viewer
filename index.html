@@ -51,17 +51,18 @@ header h1{font-size:18px;margin:0}
 <header>
   <h1>Comfy Chat Pack Viewer</h1><span id="count"></span>
   <button class="btn main" id="add">Add a .ccpack file</button>
-  <button class="btn danger" id="wipe" hidden>Remove all</button>
+  <button class="btn" id="repack" hidden>Save pack without deleted</button>
+  <button class="btn" id="wipe" hidden>Close</button>
 </header>
 <div id="note"></div>
 <div id="lock">
   <div id="lockText"></div>
-  <div class="row"><input type="password" id="pw" placeholder="Password" autocomplete="off"><button class="btn main" id="unlock">Unlock</button><button class="btn" id="lockDrop">Remove it</button></div>
+  <div class="row"><input type="password" id="pw" placeholder="Password" autocomplete="off"><button class="btn main" id="unlock">Unlock</button><button class="btn" id="lockDrop">Cancel</button></div>
   <div id="lockMsg"></div>
 </div>
 <div id="empty">
   <h2>No pictures yet</h2>
-  <p>Open a <b>.ccpack</b> file made with <b>Export</b> in the Comfy Chat gallery. The pictures are decoded on this device only; nothing is uploaded.</p>
+  <p>Open a <b>.ccpack</b> file made with <b>Export</b> in the Comfy Chat gallery. The pictures are read straight from that file: nothing is uploaded and nothing is saved on this device.</p>
   <div id="dropzone">Tap here to choose the .ccpack file</div>
 </div>
 <input type="file" id="file" hidden>
@@ -79,7 +80,7 @@ header h1{font-size:18px;margin:0}
 "use strict";
 const $ = s => document.querySelector(s);
 const MAGIC = "CCPACK1\n", HEAD = 25;
-const packs = [];        // {id, name, file, enc, salt, key, recs, items, deleted:Set, locked, stored}
+const packs = [];        // {id, name, file, enc, salt, key, recs, items, deleted:Set, locked}
 let view = [];           // what's on screen: [{p, i, meta}]
 let cur = -1, io = null;
 const full = new Map();  // "packId:i" -> object URL (only a few kept, to save memory)
@@ -87,17 +88,11 @@ const full = new Map();  // "packId:i" -> object URL (only a few kept, to save m
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
 function note(t, cls){ const n = $("#note"); n.textContent = t || ""; n.className = cls || ""; }
 
-// storage on this device (best effort)
-function idb(){ return new Promise((res, rej) => { try{ const r = indexedDB.open("ccpack", 1); r.onupgradeneeded = () => r.result.createObjectStore("packs", {keyPath:"id"}); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }catch(e){ rej(e); } }); }
-async function dbRun(mode, fn){ const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction("packs", mode); const q = fn(tx.objectStore("packs")); tx.oncomplete = () => res(q && q.result); tx.onerror = tx.onabort = () => rej(tx.error || new Error("storage")); }); }
-async function dbSave(p){ try{ await dbRun("readwrite", s => s.put({id:p.id, name:p.name, blob:p.file, deleted:[...p.deleted], added:p.added})); p.stored = true; return true; }catch(e){ p.stored = false; return false; } }
-async function dbDrop(id){ try{ await dbRun("readwrite", s => s.delete(id)); }catch(e){} }
-
 // reading a pack
 async function bytes(file, off, len){ return new Uint8Array(await file.slice(off, off + len).arrayBuffer()); }
 async function makeKey(pw, salt){
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:200000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["decrypt"]);
+  return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:200000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["decrypt", "encrypt"]);
 }
 async function readRec(p, n){
   const r = p.recs[n];
@@ -116,7 +111,7 @@ async function parse(file, name){
     recs.push({off: off + 4, len}); off += 4 + len;
   }
   if (!recs.length) throw new Error("The file is empty.");
-  return {id:null, name: name || "pack", file, enc: !!(head[8] & 1), salt: head.slice(9, 25), key:null, recs, items:[], deleted:new Set(), locked:true, stored:false, added:Date.now()};
+  return {id:null, name: name || "pack", file, enc: !!(head[8] & 1), salt: head.slice(9, 25), key:null, recs, items:[], deleted:new Set(), locked:true};
 }
 async function openIndex(p){          // throws if the password is wrong
   const first = await readRec(p, 0);
@@ -136,11 +131,10 @@ async function addFile(file){
   else { try{ await openIndex(p); await adopt(p); }catch(e){ packs.splice(packs.indexOf(p), 1); note("That file is damaged.", "err"); } }
   render();
 }
-async function adopt(p){              // an opened pack joins the library
+async function adopt(p){              // an opened pack joins what's on screen (only in memory)
   const twin = packs.find(x => x !== p && x.id === p.id);
-  if (twin){ p.deleted = twin.deleted; packs.splice(packs.indexOf(twin), 1); }
-  const ok = await dbSave(p);
-  note(ok ? "Added. It's kept on this device, so it will be here next time." : "Added. This device wouldn't let me keep it, so you'll need to open the file again next time.", ok ? "ok" : "");
+  if (twin) packs.splice(packs.indexOf(twin), 1);
+  note("Opened. Nothing is saved on this device, so pick the file again next time.", "ok");
 }
 function showLock(){
   const locked = packs.filter(p => p.locked);
@@ -153,7 +147,7 @@ async function unlock(){
   $("#lockMsg").style.color = "var(--muted)"; $("#lockMsg").textContent = "Checking...";
   let opened = 0;
   for (const p of packs.filter(x => x.locked)){
-    try{ p.key = await makeKey(pw, p.salt); await openIndex(p); opened++; if (!p.stored) await adopt(p); }
+    try{ p.key = await makeKey(pw, p.salt); await openIndex(p); opened++; await adopt(p); }
     catch(e){ p.key = null; }
   }
   $("#pw").value = "";
@@ -170,6 +164,7 @@ function render(){
   $("#count").textContent = view.length ? np + " picture" + (np === 1 ? "" : "s") + (nv ? ", " + nv + " video" + (nv === 1 ? "" : "s") : "") : "";
   $("#empty").hidden = view.length > 0 || packs.some(p => p.locked);
   $("#wipe").hidden = !packs.length;
+  $("#repack").hidden = !packs.some(p => !p.locked && p.deleted.size);
   $("#grid").innerHTML = view.map((v, n) => {
     const t = typeof v.meta.thumb === "string" && v.meta.thumb.indexOf("data:image/") === 0 ? v.meta.thumb : "";
     return `<button class="cell" data-n="${n}">${t ? `<img src="${esc(t)}" alt="">` : (v.meta.video ? "&#9654;" : "")}${v.meta.video ? '<span class="badge">Video</span>' : ""}</button>`;
@@ -210,7 +205,7 @@ async function openBig(n){
 }
 function closeBig(){ $("#big").classList.remove("open"); $("#stage").innerHTML = ""; cur = -1; }
 function step(d){ if (view.length > 1 && cur >= 0) openBig((cur + d + view.length) % view.length); }
-function disarm(){ const d = $("#del"); d.classList.remove("armed"); d.textContent = "Delete"; const w = $("#wipe"); w.classList.remove("armed"); w.textContent = "Remove all"; }
+function disarm(){ const d = $("#del"); d.classList.remove("armed"); d.textContent = "Delete"; }
 
 function safeName(meta){
   let n = String(meta.name || "picture").replace(/[^\w.\- ]+/g, "_");
@@ -224,15 +219,7 @@ async function saveCur(){
   say("Getting it ready...");
   let blob; try{ blob = await blobFor(v); }catch(e){ say("Couldn't open this one."); return; }
   const name = safeName(v.meta);
-  // iPad / iPhone: the share sheet (Save Image, Save to Files...). Computers: a normal download.
-  if (navigator.maxTouchPoints > 1 && navigator.canShare){
-    try{
-      const f = new File([blob], name, {type: blob.type});
-      if (navigator.canShare({files:[f]})){ await navigator.share({files:[f]}); say(""); return; }
-    }catch(e){ if (e && e.name === "AbortError"){ say(""); return; } }
-  }
-  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  await offer(blob, name);
   say(v.meta.video ? "" : "If nothing happened, press and hold the picture and choose Save.");
 }
 async function deleteCur(){
@@ -240,27 +227,50 @@ async function deleteCur(){
   if (!d.classList.contains("armed")){ d.classList.add("armed"); d.textContent = "Tap again to delete"; setTimeout(() => { if (view[cur] === v) disarm(); }, 4000); return; }
   v.p.deleted.add(v.i);
   const k = v.p.id + ":" + v.i; if (full.has(k)){ URL.revokeObjectURL(full.get(k)); full.delete(k); }
-  if (v.p.deleted.size >= v.p.items.length){ packs.splice(packs.indexOf(v.p), 1); await dbDrop(v.p.id); }   // nothing left in that pack: free the space
-  else if (v.p.stored) await dbSave(v.p);
   const at = cur; render();
   if (view.length) openBig(Math.min(at, view.length - 1)); else closeBig();
+  note("Deleted from what you see here. The .ccpack file itself is unchanged: press \"Save pack without deleted\" to get a new file without them.");
 }
-async function wipe(){
-  const w = $("#wipe");
-  if (!w.classList.contains("armed")){ w.classList.add("armed"); w.textContent = "Tap again to remove everything"; setTimeout(disarm, 4000); return; }
-  for (const p of packs.splice(0)) await dbDrop(p.id);
+async function offer(blob, name){     // iPad / iPhone: share sheet (Save to Files...). Computers: a normal download.
+  if (navigator.maxTouchPoints > 1 && navigator.canShare){
+    try{
+      const f = new File([blob], name, {type: blob.type || "application/octet-stream"});
+      if (navigator.canShare({files:[f]})){ await navigator.share({files:[f]}); return; }
+    }catch(e){ if (e && e.name === "AbortError") return; }
+  }
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+}
+async function repack(){              // a new .ccpack without the deleted ones (same password); the pictures are copied as they are
+  const p = packs.find(x => !x.locked && x.deleted.size); if (!p) return;
+  if (p.deleted.size >= p.items.length){ note("Everything in \"" + p.name + "\" was deleted, so there's nothing to save. Just delete that file.", "err"); return; }
+  note("Making the new file...");
+  try{
+    const keep = p.items.map((m, i) => i).filter(i => !p.deleted.has(i));
+    const mb = new TextEncoder().encode(JSON.stringify({check:"ccpack", id:"p" + Date.now().toString(36), made:new Date().toISOString(), items:keep.map(i => p.items[i])}));
+    let body = new Uint8Array(4 + mb.length); new DataView(body.buffer).setUint32(0, mb.length); body.set(mb, 4);
+    if (p.enc){ const iv = crypto.getRandomValues(new Uint8Array(12)); const ct = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM", iv}, p.key, body)); body = new Uint8Array(12 + ct.length); body.set(iv); body.set(ct, 12); }
+    const len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, body.length);
+    const parts = [p.file.slice(0, HEAD), len, body];
+    for (const i of keep){ const r = p.recs[i + 1]; parts.push(p.file.slice(r.off - 4, r.off + r.len)); }
+    await offer(new Blob(parts, {type:"application/octet-stream"}), p.name.replace(/\.ccpack$/i, "").replace(/-edited$/, "") + "-edited.ccpack");
+    note("Saved a new pack with " + keep.length + " item" + (keep.length === 1 ? "" : "s") + ". You can delete the old .ccpack file now.", "ok");
+  }catch(e){ note("Couldn't make the new file.", "err"); }
+}
+function wipe(){                      // close everything that's open (nothing was saved, so nothing else to clean up)
+  packs.splice(0);
   full.forEach(u => URL.revokeObjectURL(u)); full.clear();
-  disarm(); showLock(); render(); note("Everything was removed from this device.", "ok");
+  closeBig(); showLock(); render(); note("");
 }
 
 $("#add").onclick = $("#dropzone").onclick = () => $("#file").click();
 $("#file").onchange = e => { const f = e.target.files[0]; e.target.value = ""; addFile(f); };
 $("#unlock").onclick = unlock;
 $("#pw").addEventListener("keydown", e => { if (e.key === "Enter") unlock(); });
-$("#lockDrop").onclick = async () => { for (const p of packs.filter(x => x.locked)){ packs.splice(packs.indexOf(p), 1); if (p.id) await dbDrop(p.id); } showLock(); render(); };
+$("#lockDrop").onclick = () => { for (const p of packs.filter(x => x.locked)) packs.splice(packs.indexOf(p), 1); showLock(); render(); };
 $("#stage").onclick = e => { if (e.target.id === "stage") closeBig(); };
 $("#close").onclick = closeBig; $("#prev").onclick = () => step(-1); $("#next").onclick = () => step(1);
-$("#save").onclick = saveCur; $("#del").onclick = deleteCur; $("#wipe").onclick = wipe;
+$("#save").onclick = saveCur; $("#del").onclick = deleteCur; $("#wipe").onclick = wipe; $("#repack").onclick = repack;
 document.addEventListener("keydown", e => { if (cur < 0) return; if (e.key === "Escape") closeBig(); else if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1); });
 let tx0 = null;                      // swipe left / right in the big view
 $("#stage").addEventListener("touchstart", e => { tx0 = e.touches.length === 1 ? e.touches[0].clientX : null; }, {passive:true});
@@ -268,22 +278,8 @@ $("#stage").addEventListener("touchend", e => { if (tx0 === null) return; const 
 window.addEventListener("dragover", e => { e.preventDefault(); $("#dropzone").classList.add("over"); });
 window.addEventListener("dragleave", () => $("#dropzone").classList.remove("over"));
 window.addEventListener("drop", e => { e.preventDefault(); $("#dropzone").classList.remove("over"); addFile(e.dataTransfer.files[0]); });
+render();
 
-// start: bring back packs kept on this device
-(async () => {
-  render();
-  let saved = [];
-  try{ saved = await dbRun("readonly", s => s.getAll()) || []; }catch(e){}
-  for (const r of saved){
-    try{
-      const p = await parse(r.blob, r.name);
-      p.id = r.id; p.deleted = new Set(r.deleted || []); p.stored = true; p.added = r.added;
-      packs.push(p);
-      if (!p.enc) await openIndex(p);
-    }catch(e){}
-  }
-  showLock(); render();
-})();
 })();
 </script>
 </body>
