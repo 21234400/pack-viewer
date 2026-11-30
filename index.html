@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comfy Chat Pack Viewer</title>
+<style>
+:root{--bg:#141416;--panel:#1f1f23;--panel2:#2a2a30;--line:#3a3a42;--text:#ece9e3;--muted:#a8a39a;--accent:#d97757;--err:#e5736b;--ok:#7fb77e}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-text-size-adjust:100%}
+button,input{font:inherit;color:inherit}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap;position:sticky;top:0;background:var(--bg);z-index:2}
+header h1{font-size:18px;margin:0}
+#count{color:var(--muted);font-size:14px;flex:1;min-width:120px}
+.btn{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:9px 16px;cursor:pointer;color:var(--text);min-height:44px}
+.btn:hover{background:var(--panel2)}
+.btn.main{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.danger{border-color:var(--err);color:var(--err)}
+.btn.armed{background:var(--err);border-color:var(--err);color:#fff}
+#note{padding:8px 16px;font-size:14px;color:var(--muted);min-height:0}
+#note.err{color:var(--err)}#note.ok{color:var(--ok)}#note:empty{display:none}
+#lock{margin:14px 16px;padding:14px 16px;border:1px solid var(--line);border-radius:14px;background:var(--panel);display:none}
+#lock.open{display:block}
+#lock .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+#pw{flex:1;min-width:160px;background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:9px 12px;min-height:44px}
+#lockMsg{font-size:14px;margin-top:8px;color:var(--err);min-height:20px}
+#empty{max-width:540px;margin:9vh auto;padding:0 18px;text-align:center}
+#empty h2{font-size:24px;margin:0 0 8px}
+#empty p{color:var(--muted);margin:0 0 20px}
+#dropzone{border:2px dashed var(--line);border-radius:16px;padding:34px 18px;cursor:pointer}
+#dropzone.over{border-color:var(--accent);background:rgba(217,119,87,.08)}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;padding:8px 16px 40px}
+.cell{position:relative;aspect-ratio:1;border-radius:12px;overflow:hidden;border:1px solid var(--line);background:#0c0c0e;cursor:pointer;display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:28px;padding:0}
+.cell:hover{border-color:var(--accent)}
+.cell img{width:100%;height:100%;object-fit:cover;display:block;pointer-events:none}
+.cell .badge{position:absolute;left:6px;bottom:6px;background:rgba(0,0,0,.7);border-radius:6px;padding:1px 7px;font-size:12px;color:#fff}
+#big{position:fixed;inset:0;background:#000;display:none;flex-direction:column;z-index:5}
+#big.open{display:flex}
+#stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;padding:10px 54px}
+#stage img,#stage video{max-width:100%;max-height:100%;border-radius:6px}
+.nav{position:absolute;top:42%;transform:translateY(-50%);width:44px;height:66px;border-radius:10px;border:1px solid var(--line);background:rgba(31,31,35,.85);cursor:pointer;font-size:28px}
+#prev{left:6px}#next{right:6px}
+#close{position:absolute;top:8px;right:8px;width:44px;height:44px;border-radius:10px;border:1px solid var(--line);background:rgba(31,31,35,.85);cursor:pointer;font-size:20px}
+#bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 16px 16px;border-top:1px solid var(--line);background:var(--bg)}
+#cap{flex:1;min-width:180px;color:var(--muted);font-size:13px;max-height:4.7em;overflow:auto}
+#pos{color:var(--muted);font-size:13px}
+#bigMsg{flex-basis:100%;font-size:13px;color:var(--muted)}#bigMsg:empty{display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>Comfy Chat Pack Viewer</h1><span id="count"></span>
+  <button class="btn main" id="add">Add a .ccpack file</button>
+  <button class="btn danger" id="wipe" hidden>Remove all</button>
+</header>
+<div id="note"></div>
+<div id="lock">
+  <div id="lockText"></div>
+  <div class="row"><input type="password" id="pw" placeholder="Password" autocomplete="off"><button class="btn main" id="unlock">Unlock</button><button class="btn" id="lockDrop">Remove it</button></div>
+  <div id="lockMsg"></div>
+</div>
+<div id="empty">
+  <h2>No pictures yet</h2>
+  <p>Open a <b>.ccpack</b> file made with <b>Export</b> in the Comfy Chat gallery. The pictures are decoded on this device only; nothing is uploaded.</p>
+  <div id="dropzone">Tap here to choose the .ccpack file</div>
+</div>
+<input type="file" id="file" hidden>
+<div id="grid"></div>
+<div id="big">
+  <div id="stage"></div>
+  <button class="nav" id="prev" aria-label="Previous">&#8249;</button><button class="nav" id="next" aria-label="Next">&#8250;</button>
+  <button id="close" aria-label="Close">&#10005;</button>
+  <div id="bar"><div id="cap"></div><span id="pos"></span>
+    <button class="btn" id="save">Download</button><button class="btn danger" id="del">Delete</button>
+    <div id="bigMsg"></div></div>
+</div>
+<script>
+(() => {
+"use strict";
+const $ = s => document.querySelector(s);
+const MAGIC = "CCPACK1\n", HEAD = 25;
+const packs = [];        // {id, name, file, enc, salt, key, recs, items, deleted:Set, locked, stored}
+let view = [];           // what's on screen: [{p, i, meta}]
+let cur = -1, io = null;
+const full = new Map();  // "packId:i" -> object URL (only a few kept, to save memory)
+
+function esc(s){ return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
+function note(t, cls){ const n = $("#note"); n.textContent = t || ""; n.className = cls || ""; }
+
+// storage on this device (best effort)
+function idb(){ return new Promise((res, rej) => { try{ const r = indexedDB.open("ccpack", 1); r.onupgradeneeded = () => r.result.createObjectStore("packs", {keyPath:"id"}); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }catch(e){ rej(e); } }); }
+async function dbRun(mode, fn){ const db = await idb(); return new Promise((res, rej) => { const tx = db.transaction("packs", mode); const q = fn(tx.objectStore("packs")); tx.oncomplete = () => res(q && q.result); tx.onerror = tx.onabort = () => rej(tx.error || new Error("storage")); }); }
+async function dbSave(p){ try{ await dbRun("readwrite", s => s.put({id:p.id, name:p.name, blob:p.file, deleted:[...p.deleted], added:p.added})); p.stored = true; return true; }catch(e){ p.stored = false; return false; } }
+async function dbDrop(id){ try{ await dbRun("readwrite", s => s.delete(id)); }catch(e){} }
+
+// reading a pack
+async function bytes(file, off, len){ return new Uint8Array(await file.slice(off, off + len).arrayBuffer()); }
+async function makeKey(pw, salt){
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:200000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["decrypt"]);
+}
+async function readRec(p, n){
+  const r = p.recs[n];
+  let body = await bytes(p.file, r.off, r.len);
+  if (p.enc) body = new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM", iv: body.subarray(0, 12)}, p.key, body.subarray(12)));
+  const ml = new DataView(body.buffer, body.byteOffset, 4).getUint32(0);
+  return {meta: JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + ml))), data: body.subarray(4 + ml)};
+}
+async function parse(file, name){
+  const head = await bytes(file, 0, HEAD);
+  if (head.length < HEAD || new TextDecoder().decode(head.subarray(0, 8)) !== MAGIC) throw new Error("That isn't a Comfy Chat pack (.ccpack) file.");
+  const recs = []; let off = HEAD;
+  while (off + 4 <= file.size){
+    const len = new DataView((await bytes(file, off, 4)).buffer).getUint32(0);
+    if (off + 4 + len > file.size) throw new Error("The file is cut off. Copy it over again.");
+    recs.push({off: off + 4, len}); off += 4 + len;
+  }
+  if (!recs.length) throw new Error("The file is empty.");
+  return {id:null, name: name || "pack", file, enc: !!(head[8] & 1), salt: head.slice(9, 25), key:null, recs, items:[], deleted:new Set(), locked:true, stored:false, added:Date.now()};
+}
+async function openIndex(p){          // throws if the password is wrong
+  const first = await readRec(p, 0);
+  if (first.meta.check !== "ccpack") throw new Error("bad");
+  p.items = first.meta.items || []; p.id = p.id || first.meta.id || ("p" + Date.now()); p.locked = false;
+}
+
+// adding a file
+async function addFile(file){
+  if (!file) return;
+  note("Reading the file...");
+  let p;
+  try{ p = await parse(file, file.name); }catch(e){ note(e.message || String(e), "err"); return; }
+  if (p.enc && !(window.crypto && crypto.subtle)){ note("This browser can't open password files here.", "err"); return; }
+  packs.push(p);
+  if (p.enc){ note(""); showLock(); $("#pw").focus(); }
+  else { try{ await openIndex(p); await adopt(p); }catch(e){ packs.splice(packs.indexOf(p), 1); note("That file is damaged.", "err"); } }
+  render();
+}
+async function adopt(p){              // an opened pack joins the library
+  const twin = packs.find(x => x !== p && x.id === p.id);
+  if (twin){ p.deleted = twin.deleted; packs.splice(packs.indexOf(twin), 1); }
+  const ok = await dbSave(p);
+  note(ok ? "Added. It's kept on this device, so it will be here next time." : "Added. This device wouldn't let me keep it, so you'll need to open the file again next time.", ok ? "ok" : "");
+}
+function showLock(){
+  const locked = packs.filter(p => p.locked);
+  $("#lock").classList.toggle("open", locked.length > 0);
+  if (locked.length) $("#lockText").textContent = locked.length === 1 ? "\"" + locked[0].name + "\" has a password." : locked.length + " packs have a password. Type one and I'll open every pack it fits.";
+  $("#lockMsg").textContent = "";
+}
+async function unlock(){
+  const pw = $("#pw").value; if (!pw) return;
+  $("#lockMsg").style.color = "var(--muted)"; $("#lockMsg").textContent = "Checking...";
+  let opened = 0;
+  for (const p of packs.filter(x => x.locked)){
+    try{ p.key = await makeKey(pw, p.salt); await openIndex(p); opened++; if (!p.stored) await adopt(p); }
+    catch(e){ p.key = null; }
+  }
+  $("#pw").value = "";
+  showLock(); render();
+  if (!opened){ $("#lockMsg").style.color = "var(--err)"; $("#lockMsg").textContent = "Wrong password. Try again."; }
+}
+
+// the grid
+function render(){
+  view = [];
+  for (const p of packs) if (!p.locked) p.items.forEach((meta, i) => { if (!p.deleted.has(i)) view.push({p, i, meta}); });
+  view.sort((a, b) => (b.meta.mtime || 0) - (a.meta.mtime || 0));
+  const np = view.filter(v => !v.meta.video).length, nv = view.length - np;
+  $("#count").textContent = view.length ? np + " picture" + (np === 1 ? "" : "s") + (nv ? ", " + nv + " video" + (nv === 1 ? "" : "s") : "") : "";
+  $("#empty").hidden = view.length > 0 || packs.some(p => p.locked);
+  $("#wipe").hidden = !packs.length;
+  $("#grid").innerHTML = view.map((v, n) => {
+    const t = typeof v.meta.thumb === "string" && v.meta.thumb.indexOf("data:image/") === 0 ? v.meta.thumb : "";
+    return `<button class="cell" data-n="${n}">${t ? `<img src="${esc(t)}" alt="">` : (v.meta.video ? "&#9654;" : "")}${v.meta.video ? '<span class="badge">Video</span>' : ""}</button>`;
+  }).join("");
+  if (io) io.disconnect();
+  io = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting){ io.unobserve(e.target); lateThumb(+e.target.dataset.n, e.target); } }, {rootMargin:"200px"});
+  document.querySelectorAll(".cell").forEach(c => { c.onclick = () => openBig(+c.dataset.n); const v = view[+c.dataset.n]; if (!v.meta.thumb && !v.meta.video) io.observe(c); });
+}
+async function lateThumb(n, el){     // packs made without small previews: decode the real picture
+  const v = view[n]; if (!v) return;
+  try{ const u = await urlFor(v); if (el.isConnected) el.innerHTML = `<img src="${u}" alt="">`; }catch(e){}
+}
+async function blobFor(v){ const r = await readRec(v.p, v.i + 1); return new Blob([r.data], {type: v.meta.type || "application/octet-stream"}); }
+async function urlFor(v){
+  const k = v.p.id + ":" + v.i;
+  if (full.has(k)){ const u = full.get(k); full.delete(k); full.set(k, u); return u; }
+  const u = URL.createObjectURL(await blobFor(v));
+  full.set(k, u);
+  while (full.size > 6){ const [ok, ou] = full.entries().next().value; full.delete(ok); URL.revokeObjectURL(ou); }
+  return u;
+}
+
+// the big view
+async function openBig(n){
+  if (!view.length){ closeBig(); return; }
+  cur = n = Math.max(0, Math.min(n, view.length - 1));
+  const v = view[n];
+  $("#big").classList.add("open");
+  $("#stage").innerHTML = '<span style="color:#a8a39a">Opening...</span>';
+  $("#cap").textContent = v.meta.prompt || v.meta.name || "";
+  $("#pos").textContent = (n + 1) + " / " + view.length;
+  $("#prev").style.display = $("#next").style.display = view.length > 1 ? "" : "none";
+  $("#bigMsg").textContent = ""; disarm();
+  try{
+    const u = await urlFor(v); if (view[cur] !== v) return;
+    $("#stage").innerHTML = v.meta.video ? `<video src="${u}" controls loop autoplay playsinline></video>` : `<img src="${u}" alt="">`;
+  }catch(e){ if (view[cur] === v) $("#stage").innerHTML = '<span style="color:#e5736b">Couldn\'t open this one.</span>'; }
+}
+function closeBig(){ $("#big").classList.remove("open"); $("#stage").innerHTML = ""; cur = -1; }
+function step(d){ if (view.length > 1 && cur >= 0) openBig((cur + d + view.length) % view.length); }
+function disarm(){ const d = $("#del"); d.classList.remove("armed"); d.textContent = "Delete"; const w = $("#wipe"); w.classList.remove("armed"); w.textContent = "Remove all"; }
+
+function safeName(meta){
+  let n = String(meta.name || "picture").replace(/[^\w.\- ]+/g, "_");
+  const ext = (meta.type || "").split("/")[1] || "";
+  if (!/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(n)) n += "." + ({jpeg:"jpg", quicktime:"mov"}[ext] || ext || "png");
+  return n;
+}
+async function saveCur(){
+  const v = view[cur]; if (!v) return;
+  const say = t => { if (view[cur] === v) $("#bigMsg").textContent = t; };
+  say("Getting it ready...");
+  let blob; try{ blob = await blobFor(v); }catch(e){ say("Couldn't open this one."); return; }
+  const name = safeName(v.meta);
+  // iPad / iPhone: the share sheet (Save Image, Save to Files...). Computers: a normal download.
+  if (navigator.maxTouchPoints > 1 && navigator.canShare){
+    try{
+      const f = new File([blob], name, {type: blob.type});
+      if (navigator.canShare({files:[f]})){ await navigator.share({files:[f]}); say(""); return; }
+    }catch(e){ if (e && e.name === "AbortError"){ say(""); return; } }
+  }
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  say(v.meta.video ? "" : "If nothing happened, press and hold the picture and choose Save.");
+}
+async function deleteCur(){
+  const v = view[cur], d = $("#del"); if (!v) return;
+  if (!d.classList.contains("armed")){ d.classList.add("armed"); d.textContent = "Tap again to delete"; setTimeout(() => { if (view[cur] === v) disarm(); }, 4000); return; }
+  v.p.deleted.add(v.i);
+  const k = v.p.id + ":" + v.i; if (full.has(k)){ URL.revokeObjectURL(full.get(k)); full.delete(k); }
+  if (v.p.deleted.size >= v.p.items.length){ packs.splice(packs.indexOf(v.p), 1); await dbDrop(v.p.id); }   // nothing left in that pack: free the space
+  else if (v.p.stored) await dbSave(v.p);
+  const at = cur; render();
+  if (view.length) openBig(Math.min(at, view.length - 1)); else closeBig();
+}
+async function wipe(){
+  const w = $("#wipe");
+  if (!w.classList.contains("armed")){ w.classList.add("armed"); w.textContent = "Tap again to remove everything"; setTimeout(disarm, 4000); return; }
+  for (const p of packs.splice(0)) await dbDrop(p.id);
+  full.forEach(u => URL.revokeObjectURL(u)); full.clear();
+  disarm(); showLock(); render(); note("Everything was removed from this device.", "ok");
+}
+
+$("#add").onclick = $("#dropzone").onclick = () => $("#file").click();
+$("#file").onchange = e => { const f = e.target.files[0]; e.target.value = ""; addFile(f); };
+$("#unlock").onclick = unlock;
+$("#pw").addEventListener("keydown", e => { if (e.key === "Enter") unlock(); });
+$("#lockDrop").onclick = async () => { for (const p of packs.filter(x => x.locked)){ packs.splice(packs.indexOf(p), 1); if (p.id) await dbDrop(p.id); } showLock(); render(); };
+$("#stage").onclick = e => { if (e.target.id === "stage") closeBig(); };
+$("#close").onclick = closeBig; $("#prev").onclick = () => step(-1); $("#next").onclick = () => step(1);
+$("#save").onclick = saveCur; $("#del").onclick = deleteCur; $("#wipe").onclick = wipe;
+document.addEventListener("keydown", e => { if (cur < 0) return; if (e.key === "Escape") closeBig(); else if (e.key === "ArrowLeft") step(-1); else if (e.key === "ArrowRight") step(1); });
+let tx0 = null;                      // swipe left / right in the big view
+$("#stage").addEventListener("touchstart", e => { tx0 = e.touches.length === 1 ? e.touches[0].clientX : null; }, {passive:true});
+$("#stage").addEventListener("touchend", e => { if (tx0 === null) return; const dx = e.changedTouches[0].clientX - tx0; tx0 = null; if (Math.abs(dx) > 60) step(dx < 0 ? 1 : -1); }, {passive:true});
+window.addEventListener("dragover", e => { e.preventDefault(); $("#dropzone").classList.add("over"); });
+window.addEventListener("dragleave", () => $("#dropzone").classList.remove("over"));
+window.addEventListener("drop", e => { e.preventDefault(); $("#dropzone").classList.remove("over"); addFile(e.dataTransfer.files[0]); });
+
+// start: bring back packs kept on this device
+(async () => {
+  render();
+  let saved = [];
+  try{ saved = await dbRun("readonly", s => s.getAll()) || []; }catch(e){}
+  for (const r of saved){
+    try{
+      const p = await parse(r.blob, r.name);
+      p.id = r.id; p.deleted = new Set(r.deleted || []); p.stored = true; p.added = r.added;
+      packs.push(p);
+      if (!p.enc) await openIndex(p);
+    }catch(e){}
+  }
+  showLock(); render();
+})();
+})();
+</script>
+</body>
+</html>
