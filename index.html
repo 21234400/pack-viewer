@@ -79,45 +79,184 @@ header h1{font-size:18px;margin:0}
 (() => {
 "use strict";
 const $ = s => document.querySelector(s);
-const MAGIC = "CCPACK1\n", HEAD = 25;
-const packs = [];        // {id, name, file, enc, salt, key, recs, items, deleted:Set, locked}
+// ---- CCPACK version 2 (shared by the exporter and the viewer) ----
+// File:   "CCPACK2\n" + 4-byte header length + header JSON {v, kdf, m, t, p, salt, id, n}, then n records (4-byte length + body).
+// Key:    Argon2id(password, salt, m KiB, t passes) -> HKDF-SHA256(salt = file id) -> AES-256-GCM.
+// Record: body = 12-byte iv + AES-GCM(4-byte real length + data + padding). Extra authenticated data =
+//         SHA-256(whole header) + record number + record count, so a record only opens in its own slot of its own file.
+// Index:  record 0 lists the items (name, prompt, preview, which record) and the SHA-256 + length of every other record.
+// Hiding: record sizes are padded (Padme), the record count is rounded up with dummy records, and the order is shuffled.
+const CC2 = (() => {
+  const MAGIC = "CCPACK2\n", te = new TextEncoder(), td = new TextDecoder();
+  const LIMITS = {head: 4096, index: 64 * 1048576, rec: 1024 * 1048576, n: 100000};
+  const b64 = u => btoa(String.fromCharCode.apply(null, u));
+  const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  const hex = u => Array.from(u, b => b.toString(16).padStart(2, "0")).join("");
+  const sha = async u => new Uint8Array(await crypto.subtle.digest("SHA-256", u));
+  const u32 = n => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n); return b; };
+  const rd32 = (u, o) => new DataView(u.buffer, u.byteOffset + (o || 0), 4).getUint32(0);
+  const rand = n => crypto.getRandomValues(new Uint8Array(n));
+  const randInt = n => rd32(rand(4)) % n;
+  function padme(L){ if (L < 2) return L; const E = Math.floor(Math.log2(L)), S = Math.floor(Math.log2(E)) + 1, m = Math.pow(2, E - S) - 1; return L + m - ((L + m) % (m + 1)); }
+  function okHeader(h){
+    const int = (x, a, b) => Number.isInteger(x) && x >= a && x <= b;
+    const b16 = s => { try{ return typeof s === "string" && unb64(s).length === 16; }catch(e){ return false; } };
+    return h && h.v === 2 && h.kdf === "argon2id" && int(h.m, 8192, 1048576) && int(h.t, 1, 16) && int(h.p, 1, 4) && b16(h.salt) && b16(h.id) && int(h.n, 2, LIMITS.n);
+  }
+  function headBytes(h){ const j = te.encode(JSON.stringify(h)); const out = new Uint8Array(12 + j.length); out.set(te.encode(MAGIC)); out.set(u32(j.length), 8); out.set(j, 12); return out; }
+  async function master(pw, h){       // the slow, memory-hard step
+    const raw = await hashwasm.argon2id({password: pw.normalize("NFKC"), salt: unb64(h.salt), parallelism: h.p, iterations: h.t, memorySize: h.m, hashLength: 32, outputType: "binary"});
+    const base = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+    raw.fill(0);
+    return base;
+  }
+  function subkey(base, h){ return crypto.subtle.deriveKey({name:"HKDF", hash:"SHA-256", salt: unb64(h.id), info: te.encode("ccpack2 aes-256-gcm")}, base, {name:"AES-GCM", length:256}, false, ["encrypt", "decrypt"]); }
+  function aad(hh, i, n){ const a = new Uint8Array(40); a.set(hh); a.set(u32(i), 32); a.set(u32(n), 36); return a; }
+  async function seal(key, hh, i, n, data){
+    const plain = new Uint8Array(padme(4 + data.length)); plain.set(u32(data.length)); plain.set(data, 4);
+    const iv = rand(12), ct = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM", iv, additionalData: aad(hh, i, n)}, key, plain));
+    const body = new Uint8Array(12 + ct.length); body.set(iv); body.set(ct, 12); return body;
+  }
+  async function open(key, hh, i, n, body){
+    const plain = new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM", iv: body.subarray(0, 12), additionalData: aad(hh, i, n)}, key, body.subarray(12)));
+    const real = rd32(plain); if (real > plain.length - 4) throw new Error("bad record");
+    return plain.subarray(4, 4 + real);
+  }
+  // Make a pack. base = HKDF key from master(); kdf = {m, t, p, salt}; get(i) -> {meta, data:Uint8Array} or null to skip.
+  async function build(base, kdf, count, get, onStep){
+    const slots = Math.max(8, Math.ceil(count / 8) * 8), n = slots + 1;
+    const h = {v:2, kdf:"argon2id", m:kdf.m, t:kdf.t, p:kdf.p, salt:kdf.salt, id:b64(rand(16)), n};
+    const head = headBytes(h), hh = await sha(head), key = await subkey(base, h);
+    const order = Array.from({length: slots}, (_, i) => i + 1);
+    for (let i = order.length - 1; i > 0; i--){ const j = randInt(i + 1); [order[i], order[j]] = [order[j], order[i]]; }
+    const parts = new Array(n), recs = new Array(slots), items = [], sizes = [];
+    let used = 0;
+    for (let i = 0; i < count; i++){
+      if (onStep) await onStep(i);
+      const it = await get(i); if (!it) continue;
+      const slot = order[used++], body = await seal(key, hh, slot, n, it.data);
+      recs[slot - 1] = {h: hex(await sha(body)), l: body.length}; parts[slot] = [u32(body.length), body];
+      items.push(Object.assign({}, it.meta, {rec: slot})); sizes.push(it.data.length);
+    }
+    if (!items.length) throw new Error("None of the files could be read.");
+    for (; used < slots; used++){     // dummy records: sized like a real one, never listed in the index
+      const slot = order[used], body = await seal(key, hh, slot, n, new Uint8Array(sizes[randInt(sizes.length)]));
+      recs[slot - 1] = {h: hex(await sha(body)), l: body.length}; parts[slot] = [u32(body.length), body];
+    }
+    const index = await seal(key, hh, 0, n, te.encode(JSON.stringify({check:"ccpack2", made:new Date().toISOString(), items, recs})));
+    parts[0] = [u32(index.length), index];
+    return {blob: new Blob([head].concat(...parts), {type:"application/octet-stream"}), items: items.length};
+  }
+  // Read the outside of a pack (no password needed): header + where each record is. Throws if anything is off.
+  async function scan(file){
+    const bytes = async (o, l) => new Uint8Array(await file.slice(o, o + l).arrayBuffer());
+    const hl = rd32(await bytes(8, 4)); if (hl < 2 || hl > LIMITS.head) throw new Error("The file is damaged.");
+    const head = await bytes(0, 12 + hl); let h;
+    try{ h = JSON.parse(td.decode(head.subarray(12))); }catch(e){ throw new Error("The file is damaged."); }
+    if (!okHeader(h)) throw new Error("The file is damaged, or was made by a newer version.");
+    const recs = []; let off = head.length;
+    for (let i = 0; i < h.n; i++){
+      if (off + 4 > file.size) throw new Error("The file is cut off or was changed. Copy it over again.");
+      const len = rd32(await bytes(off, 4));
+      if (len < 28 || len > (i ? LIMITS.rec : LIMITS.index) || off + 4 + len > file.size) throw new Error("The file is cut off or was changed. Copy it over again.");
+      recs.push({off: off + 4, len}); off += 4 + len;
+    }
+    if (off !== file.size) throw new Error("The file has extra data added to it. Copy it over again.");
+    return {h, hh: await sha(head), recs};
+  }
+  const TYPES = /^(image\/(png|jpeg|webp|gif)|video\/(mp4|webm|quicktime))$/, THUMB = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+\/]+=*$/;
+  // Open the index with the key (fails on a wrong password or any change to the file) and check it against the file.
+  async function index(file, s, key, onStep){
+    const body = new Uint8Array(await file.slice(s.recs[0].off, s.recs[0].off + s.recs[0].len).arrayBuffer());
+    const ix = JSON.parse(td.decode(await open(key, s.hh, 0, s.h.n, body)));
+    const bad = () => { throw new Error("The file was changed after it was made."); };
+    if (!ix || ix.check !== "ccpack2" || !Array.isArray(ix.items) || !Array.isArray(ix.recs) || ix.recs.length !== s.h.n - 1) bad();
+    ix.recs.forEach((r, i) => { if (!r || typeof r.h !== "string" || !/^[0-9a-f]{64}$/.test(r.h) || r.l !== s.recs[i + 1].len) bad(); });
+    for (let i = 1; i < s.h.n; i++){    // fingerprint every record now, so a pack with any changed byte is refused as a whole
+      if (onStep) await onStep(i, s.h.n);
+      const r = s.recs[i]; if (hex(await sha(new Uint8Array(await file.slice(r.off, r.off + r.len).arrayBuffer()))) !== ix.recs[i - 1].h) bad();
+    }
+    const seen = new Set(), str = (x, max) => typeof x === "string" ? x.slice(0, max) : "";
+    const items = ix.items.map(it => {
+      if (!it || !Number.isInteger(it.rec) || it.rec < 1 || it.rec >= s.h.n || seen.has(it.rec)) bad();
+      seen.add(it.rec);
+      const type = TYPES.test(it.type) ? it.type : "application/octet-stream";
+      return {name: str(it.name, 200) || "picture", type, video: type.indexOf("video/") === 0, mtime: typeof it.mtime === "number" ? it.mtime : 0, prompt: str(it.prompt, 20000), thumb: typeof it.thumb === "string" && it.thumb.length < 400000 && THUMB.test(it.thumb) ? it.thumb : "", rec: it.rec};
+    });
+    return {items, recs: ix.recs};
+  }
+  // One item's bytes: checks the record's fingerprint from the index first, then decrypts it.
+  async function read(file, s, key, recs, slot){
+    const r = s.recs[slot], body = new Uint8Array(await file.slice(r.off, r.off + r.len).arrayBuffer());
+    if (hex(await sha(body)) !== recs[slot - 1].h) throw new Error("This part of the file was changed.");
+    return open(key, s.hh, slot, s.h.n, body);
+  }
+  return {MAGIC, b64, rand, master, subkey, build, scan, index, read};
+})();
+const MAGIC1 = "CCPACK1\n", HEAD1 = 25;
+const packs = [];        // {name, file, ver, enc, locked, deleted:Set, items, ...}  v1: salt, key, recs   v2: s (scan), base, key, recs
 let view = [];           // what's on screen: [{p, i, meta}]
 let cur = -1, io = null;
-const full = new Map();  // "packId:i" -> object URL (only a few kept, to save memory)
+const full = new Map();  // "pack#:i" -> object URL (only a few kept, to save memory)
+let packNo = 0;
 
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
 function note(t, cls){ const n = $("#note"); n.textContent = t || ""; n.className = cls || ""; }
 
+// the Argon2 library: a copy next to this page if there is one, else a pinned copy from a CDN (checked against its fingerprint)
+let argonP = null;
+function loadScript(src, integrity){ return new Promise((res, rej) => { const s = document.createElement("script"); s.src = src; if (integrity){ s.integrity = integrity; s.crossOrigin = "anonymous"; } s.onload = res; s.onerror = () => { s.remove(); rej(new Error("load")); }; document.head.appendChild(s); }); }
+function needArgon(){
+  if (window.hashwasm) return Promise.resolve();
+  if (!argonP) argonP = loadScript("argon2.umd.min.js").catch(() => loadScript("https://cdn.jsdelivr.net/npm/hash-wasm@4.13.0/dist/argon2.umd.min.js", "sha384-ucC4sxuigvSaLeyhcJawckwyUdeGYHVtI5thKde7BmbSVGOVAfMvEilREY/G+pHi")).catch(e => { argonP = null; throw e; });
+  return argonP;
+}
+
 // reading a pack
 async function bytes(file, off, len){ return new Uint8Array(await file.slice(off, off + len).arrayBuffer()); }
-async function makeKey(pw, salt){
-  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey({name:"PBKDF2", salt, iterations:200000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["decrypt", "encrypt"]);
+async function parse(file, name){
+  const magic = new TextDecoder().decode(await bytes(file, 0, 8));
+  const p = {no: ++packNo, name: name || "pack", file, deleted: new Set(), items: [], locked: true};
+  if (magic === CC2.MAGIC){ p.ver = 2; p.enc = true; p.s = await CC2.scan(file); return p; }
+  if (magic !== MAGIC1) throw new Error("That isn't a Comfy Chat pack (.ccpack) file.");
+  const head = await bytes(file, 0, HEAD1);               // old format (version 1): still opens, read-only
+  if (head.length < HEAD1) throw new Error("The file is cut off. Copy it over again.");
+  const recs = []; let off = HEAD1;
+  while (off + 4 <= file.size){
+    const len = new DataView((await bytes(file, off, 4)).buffer).getUint32(0);
+    if (len > 1073741824 || off + 4 + len > file.size) throw new Error("The file is cut off. Copy it over again.");
+    recs.push({off: off + 4, len}); off += 4 + len;
+  }
+  if (!recs.length) throw new Error("The file is empty.");
+  return Object.assign(p, {ver: 1, enc: !!(head[8] & 1), salt: head.slice(9, 25), key: null, recs});
 }
-async function readRec(p, n){
+async function readRec1(p, n){
   const r = p.recs[n];
   let body = await bytes(p.file, r.off, r.len);
   if (p.enc) body = new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM", iv: body.subarray(0, 12)}, p.key, body.subarray(12)));
   const ml = new DataView(body.buffer, body.byteOffset, 4).getUint32(0);
   return {meta: JSON.parse(new TextDecoder().decode(body.subarray(4, 4 + ml))), data: body.subarray(4 + ml)};
 }
-async function parse(file, name){
-  const head = await bytes(file, 0, HEAD);
-  if (head.length < HEAD || new TextDecoder().decode(head.subarray(0, 8)) !== MAGIC) throw new Error("That isn't a Comfy Chat pack (.ccpack) file.");
-  const recs = []; let off = HEAD;
-  while (off + 4 <= file.size){
-    const len = new DataView((await bytes(file, off, 4)).buffer).getUint32(0);
-    if (off + 4 + len > file.size) throw new Error("The file is cut off. Copy it over again.");
-    recs.push({off: off + 4, len}); off += 4 + len;
+const THUMB1 = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+\/]+=*$/, TYPES1 = /^(image\/(png|jpeg|webp|gif)|video\/(mp4|webm|quicktime))$/;
+async function unlockPack(p, pw){       // throws if the password is wrong
+  if (p.ver === 2){
+    await needArgon();
+    p.base = await CC2.master(pw, p.s.h); p.key = await CC2.subkey(p.base, p.s.h);
+    const ix = await CC2.index(p.file, p.s, p.key, async (i, n) => { if (i % 4 === 1){ $("#lockMsg").textContent = "Password is right. Checking the file hasn't been changed... " + Math.round(i / n * 100) + "%"; await new Promise(r => setTimeout(r, 0)); } });
+    p.items = ix.items; p.recs = ix.recs;
+  } else {
+    if (p.enc){
+      const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveKey"]);
+      p.key = await crypto.subtle.deriveKey({name:"PBKDF2", salt: p.salt, iterations:200000, hash:"SHA-256"}, base, {name:"AES-GCM", length:256}, false, ["decrypt"]);
+    }
+    const first = await readRec1(p, 0);
+    if (first.meta.check !== "ccpack" || !Array.isArray(first.meta.items)) throw new Error("bad");
+    p.items = first.meta.items.slice(0, p.recs.length - 1).map(it => { it = it || {}; const type = TYPES1.test(it.type) ? it.type : "application/octet-stream";
+      return {name: typeof it.name === "string" ? it.name.slice(0, 200) : "picture", type, video: type.indexOf("video/") === 0, mtime: typeof it.mtime === "number" ? it.mtime : 0, prompt: typeof it.prompt === "string" ? it.prompt : "", thumb: typeof it.thumb === "string" && THUMB1.test(it.thumb) ? it.thumb : ""}; });
   }
-  if (!recs.length) throw new Error("The file is empty.");
-  return {id:null, name: name || "pack", file, enc: !!(head[8] & 1), salt: head.slice(9, 25), key:null, recs, items:[], deleted:new Set(), locked:true};
+  p.locked = false;
 }
-async function openIndex(p){          // throws if the password is wrong
-  const first = await readRec(p, 0);
-  if (first.meta.check !== "ccpack") throw new Error("bad");
-  p.items = first.meta.items || []; p.id = p.id || first.meta.id || ("p" + Date.now()); p.locked = false;
-}
+async function dataFor(v){ return v.p.ver === 2 ? CC2.read(v.p.file, v.p.s, v.p.key, v.p.recs, v.meta.rec) : (await readRec1(v.p, v.i + 1)).data; }
 
 // adding a file
 async function addFile(file){
@@ -125,34 +264,39 @@ async function addFile(file){
   note("Reading the file...");
   let p;
   try{ p = await parse(file, file.name); }catch(e){ note(e.message || String(e), "err"); return; }
-  if (p.enc && !(window.crypto && crypto.subtle)){ note("This browser can't open password files here.", "err"); return; }
+  if (!(window.crypto && crypto.subtle)){ note("This browser can't open packs from here.", "err"); return; }
   packs.push(p);
-  if (p.enc){ note(""); showLock(); $("#pw").focus(); }
-  else { try{ await openIndex(p); await adopt(p); }catch(e){ packs.splice(packs.indexOf(p), 1); note("That file is damaged.", "err"); } }
+  if (p.enc){ note(""); showLock(); $("#pw").focus(); if (p.ver === 2) needArgon().catch(() => {}); }
+  else { try{ await unlockPack(p, ""); note("Opened. This old pack has no password, so anyone with the file can see it.", ""); }catch(e){ packs.splice(packs.indexOf(p), 1); note("That file is damaged.", "err"); } }
   render();
-}
-async function adopt(p){              // an opened pack joins what's on screen (only in memory)
-  const twin = packs.find(x => x !== p && x.id === p.id);
-  if (twin) packs.splice(packs.indexOf(twin), 1);
-  note("Opened. Nothing is saved on this device, so pick the file again next time.", "ok");
 }
 function showLock(){
   const locked = packs.filter(p => p.locked);
   $("#lock").classList.toggle("open", locked.length > 0);
-  if (locked.length) $("#lockText").textContent = locked.length === 1 ? "\"" + locked[0].name + "\" has a password." : locked.length + " packs have a password. Type one and I'll open every pack it fits.";
+  if (locked.length) $("#lockText").textContent = locked.length === 1 ? "\"" + locked[0].name + "\" needs its password." : locked.length + " packs need a password. Type one and I'll open every pack it fits.";
   $("#lockMsg").textContent = "";
 }
+let unlocking = false;
 async function unlock(){
-  const pw = $("#pw").value; if (!pw) return;
-  $("#lockMsg").style.color = "var(--muted)"; $("#lockMsg").textContent = "Checking...";
-  let opened = 0;
+  const pw = $("#pw").value; if (!pw || unlocking) return;
+  unlocking = true; $("#unlock").disabled = true;
+  $("#lockMsg").style.color = "var(--muted)"; $("#lockMsg").textContent = "Checking... (this takes a few seconds on purpose)";
+  await new Promise(r => setTimeout(r, 30));
+  let opened = 0, why = "";
   for (const p of packs.filter(x => x.locked)){
-    try{ p.key = await makeKey(pw, p.salt); await openIndex(p); opened++; await adopt(p); }
-    catch(e){ p.key = null; }
+    try{ await unlockPack(p, pw); opened++; }
+    catch(e){
+      p.key = p.base = null;
+      const m = String(e && e.message || e);
+      if (m === "load") why = "Couldn't load the unlocking code. Check the internet connection and try again.";
+      else if (/changed after/.test(m)) why = m;
+      else if (/memory|allocat|grow|RangeError/i.test(m + (e && e.name))) why = "This device doesn't have enough memory to open this pack. Export it again with the lower strength setting.";
+    }
   }
-  $("#pw").value = "";
+  $("#pw").value = ""; unlocking = false; $("#unlock").disabled = false;
   showLock(); render();
-  if (!opened){ $("#lockMsg").style.color = "var(--err)"; $("#lockMsg").textContent = "Wrong password. Try again."; }
+  if (opened) note("Opened. Nothing is saved on this device, so pick the file again next time.", "ok");
+  else { $("#lockMsg").style.color = "var(--err)"; $("#lockMsg").textContent = why || "Wrong password, or the file was changed. Try again."; }
 }
 
 // the grid
@@ -164,11 +308,8 @@ function render(){
   $("#count").textContent = view.length ? np + " picture" + (np === 1 ? "" : "s") + (nv ? ", " + nv + " video" + (nv === 1 ? "" : "s") : "") : "";
   $("#empty").hidden = view.length > 0 || packs.some(p => p.locked);
   $("#wipe").hidden = !packs.length;
-  $("#repack").hidden = !packs.some(p => !p.locked && p.deleted.size);
-  $("#grid").innerHTML = view.map((v, n) => {
-    const t = typeof v.meta.thumb === "string" && v.meta.thumb.indexOf("data:image/") === 0 ? v.meta.thumb : "";
-    return `<button class="cell" data-n="${n}">${t ? `<img src="${esc(t)}" alt="">` : (v.meta.video ? "&#9654;" : "")}${v.meta.video ? '<span class="badge">Video</span>' : ""}</button>`;
-  }).join("");
+  $("#repack").hidden = !packs.some(p => !p.locked && p.ver === 2 && p.deleted.size);
+  $("#grid").innerHTML = view.map((v, n) => `<button class="cell" data-n="${n}">${v.meta.thumb ? `<img src="${esc(v.meta.thumb)}" alt="">` : (v.meta.video ? "&#9654;" : "")}${v.meta.video ? '<span class="badge">Video</span>' : ""}</button>`).join("");
   if (io) io.disconnect();
   io = new IntersectionObserver(es => { for (const e of es) if (e.isIntersecting){ io.unobserve(e.target); lateThumb(+e.target.dataset.n, e.target); } }, {rootMargin:"200px"});
   document.querySelectorAll(".cell").forEach(c => { c.onclick = () => openBig(+c.dataset.n); const v = view[+c.dataset.n]; if (!v.meta.thumb && !v.meta.video) io.observe(c); });
@@ -177,9 +318,9 @@ async function lateThumb(n, el){     // packs made without small previews: decod
   const v = view[n]; if (!v) return;
   try{ const u = await urlFor(v); if (el.isConnected) el.innerHTML = `<img src="${u}" alt="">`; }catch(e){}
 }
-async function blobFor(v){ const r = await readRec(v.p, v.i + 1); return new Blob([r.data], {type: v.meta.type || "application/octet-stream"}); }
+async function blobFor(v){ return new Blob([await dataFor(v)], {type: v.meta.type}); }
 async function urlFor(v){
-  const k = v.p.id + ":" + v.i;
+  const k = v.p.no + ":" + v.i;
   if (full.has(k)){ const u = full.get(k); full.delete(k); full.set(k, u); return u; }
   const u = URL.createObjectURL(await blobFor(v));
   full.set(k, u);
@@ -201,7 +342,7 @@ async function openBig(n){
   try{
     const u = await urlFor(v); if (view[cur] !== v) return;
     $("#stage").innerHTML = v.meta.video ? `<video src="${u}" controls loop autoplay playsinline></video>` : `<img src="${u}" alt="">`;
-  }catch(e){ if (view[cur] === v) $("#stage").innerHTML = '<span style="color:#e5736b">Couldn\'t open this one.</span>'; }
+  }catch(e){ if (view[cur] === v) $("#stage").innerHTML = '<span style="color:#e5736b">Couldn\'t open this one: ' + esc(/changed/.test(e && e.message) ? "this part of the file was changed." : "it's damaged.") + '</span>'; }
 }
 function closeBig(){ $("#big").classList.remove("open"); $("#stage").innerHTML = ""; cur = -1; }
 function step(d){ if (view.length > 1 && cur >= 0) openBig((cur + d + view.length) % view.length); }
@@ -210,26 +351,8 @@ function disarm(){ const d = $("#del"); d.classList.remove("armed"); d.textConte
 function safeName(meta){
   let n = String(meta.name || "picture").replace(/[^\w.\- ]+/g, "_");
   const ext = (meta.type || "").split("/")[1] || "";
-  if (!/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(n)) n += "." + ({jpeg:"jpg", quicktime:"mov"}[ext] || ext || "png");
+  if (!/\.(png|jpe?g|webp|gif|mp4|webm|mov)$/i.test(n)) n += "." + ({jpeg:"jpg", quicktime:"mov"}[ext] || "png");
   return n;
-}
-async function saveCur(){
-  const v = view[cur]; if (!v) return;
-  const say = t => { if (view[cur] === v) $("#bigMsg").textContent = t; };
-  say("Getting it ready...");
-  let blob; try{ blob = await blobFor(v); }catch(e){ say("Couldn't open this one."); return; }
-  const name = safeName(v.meta);
-  await offer(blob, name);
-  say(v.meta.video ? "" : "If nothing happened, press and hold the picture and choose Save.");
-}
-async function deleteCur(){
-  const v = view[cur], d = $("#del"); if (!v) return;
-  if (!d.classList.contains("armed")){ d.classList.add("armed"); d.textContent = "Tap again to delete"; setTimeout(() => { if (view[cur] === v) disarm(); }, 4000); return; }
-  v.p.deleted.add(v.i);
-  const k = v.p.id + ":" + v.i; if (full.has(k)){ URL.revokeObjectURL(full.get(k)); full.delete(k); }
-  const at = cur; render();
-  if (view.length) openBig(Math.min(at, view.length - 1)); else closeBig();
-  note("Deleted from what you see here. The .ccpack file itself is unchanged: press \"Save pack without deleted\" to get a new file without them.");
 }
 async function offer(blob, name){     // iPad / iPhone: share sheet (Save to Files...). Computers: a normal download.
   if (navigator.maxTouchPoints > 1 && navigator.canShare){
@@ -241,21 +364,39 @@ async function offer(blob, name){     // iPad / iPhone: share sheet (Save to Fil
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
-async function repack(){              // a new .ccpack without the deleted ones (same password); the pictures are copied as they are
-  const p = packs.find(x => !x.locked && x.deleted.size); if (!p) return;
-  if (p.deleted.size >= p.items.length){ note("Everything in \"" + p.name + "\" was deleted, so there's nothing to save. Just delete that file.", "err"); return; }
-  note("Making the new file...");
+async function saveCur(){
+  const v = view[cur]; if (!v) return;
+  const say = t => { if (view[cur] === v) $("#bigMsg").textContent = t; };
+  say("Getting it ready...");
+  let blob; try{ blob = await blobFor(v); }catch(e){ say("Couldn't open this one."); return; }
+  await offer(blob, safeName(v.meta));
+  say(v.meta.video ? "" : "If nothing happened, press and hold the picture and choose Save.");
+}
+async function deleteCur(){
+  const v = view[cur], d = $("#del"); if (!v) return;
+  if (!d.classList.contains("armed")){ d.classList.add("armed"); d.textContent = "Tap again to delete"; setTimeout(() => { if (view[cur] === v) disarm(); }, 4000); return; }
+  v.p.deleted.add(v.i);
+  const k = v.p.no + ":" + v.i; if (full.has(k)){ URL.revokeObjectURL(full.get(k)); full.delete(k); }
+  const at = cur; render();
+  if (view.length) openBig(Math.min(at, view.length - 1)); else closeBig();
+  note(v.p.ver === 2 ? "Deleted from what you see here. The .ccpack file itself is unchanged: press \"Save pack without deleted\" to get a new file without them."
+    : "Hidden for now. This is an old-format pack, so it can't be saved without them here: export a new one from Comfy Chat.");
+}
+async function repack(){              // a new .ccpack without the deleted ones: same password, everything encrypted again from scratch
+  const p = packs.find(x => !x.locked && x.ver === 2 && x.deleted.size); if (!p) return;
+  const keep = p.items.map((m, i) => i).filter(i => !p.deleted.has(i));
+  if (!keep.length){ note("Everything in \"" + p.name + "\" was deleted, so there's nothing to save. Just delete that file.", "err"); return; }
+  $("#repack").disabled = true;
   try{
-    const keep = p.items.map((m, i) => i).filter(i => !p.deleted.has(i));
-    const mb = new TextEncoder().encode(JSON.stringify({check:"ccpack", id:"p" + Date.now().toString(36), made:new Date().toISOString(), items:keep.map(i => p.items[i])}));
-    let body = new Uint8Array(4 + mb.length); new DataView(body.buffer).setUint32(0, mb.length); body.set(mb, 4);
-    if (p.enc){ const iv = crypto.getRandomValues(new Uint8Array(12)); const ct = new Uint8Array(await crypto.subtle.encrypt({name:"AES-GCM", iv}, p.key, body)); body = new Uint8Array(12 + ct.length); body.set(iv); body.set(ct, 12); }
-    const len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, body.length);
-    const parts = [p.file.slice(0, HEAD), len, body];
-    for (const i of keep){ const r = p.recs[i + 1]; parts.push(p.file.slice(r.off - 4, r.off + r.len)); }
-    await offer(new Blob(parts, {type:"application/octet-stream"}), p.name.replace(/\.ccpack$/i, "").replace(/-edited$/, "") + "-edited.ccpack");
-    note("Saved a new pack with " + keep.length + " item" + (keep.length === 1 ? "" : "s") + ". You can delete the old .ccpack file now.", "ok");
+    const h = p.s.h;
+    const out = await CC2.build(p.base, {m:h.m, t:h.t, p:h.p, salt:h.salt}, keep.length, async n => {
+      const m = p.items[keep[n]], meta = {name:m.name, type:m.type, video:m.video, mtime:m.mtime, prompt:m.prompt, thumb:m.thumb};
+      return {meta, data: await CC2.read(p.file, p.s, p.key, p.recs, m.rec)};
+    }, async n => { note("Making the new file... " + (n + 1) + " of " + keep.length); });
+    await offer(out.blob, p.name.replace(/\.ccpack$/i, "").replace(/-edited$/, "") + "-edited.ccpack");
+    note("Saved a new pack with " + out.items + " item" + (out.items === 1 ? "" : "s") + " and the same password. You can delete the old .ccpack file now.", "ok");
   }catch(e){ note("Couldn't make the new file.", "err"); }
+  $("#repack").disabled = false;
 }
 function wipe(){                      // close everything that's open (nothing was saved, so nothing else to clean up)
   packs.splice(0);
@@ -279,7 +420,6 @@ window.addEventListener("dragover", e => { e.preventDefault(); $("#dropzone").cl
 window.addEventListener("dragleave", () => $("#dropzone").classList.remove("over"));
 window.addEventListener("drop", e => { e.preventDefault(); $("#dropzone").classList.remove("over"); addFile(e.dataTransfer.files[0]); });
 render();
-
 })();
 </script>
 </body>
